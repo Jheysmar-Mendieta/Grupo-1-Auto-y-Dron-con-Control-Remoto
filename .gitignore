@@ -30,8 +30,9 @@ app/
 docs/
 /ControlAutoDron_Grupo1.apk
 /ControlAutoDron_Grupo1_IA_Pro.apk
+/ControlAutoDron_Grupo1_v2.apk
 !APK/ControlAutoDron_Grupo1.apk
-!APK/ControlAutoDron_Grupo1_IA_Pro.apk
+!APK/ControlAutoDron_Grupo1_v2.apk
 
 # Archivos de Sistema Operativo
 .DS_Store

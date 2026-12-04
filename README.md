@@ -14,8 +14,8 @@ Proyecto de 7mo Año Programacion (Ciclo 2026) para el control de un auto robot 
 ---
 
 ## Descargar Aplicacion Android (APK)
-* **[ControlAutoDron_Grupo1_IA_Pro.apk](APK/ControlAutoDron_Grupo1_IA_Pro.apk)** *(version con seguimiento de objetos mejorado MediaPipe + color, calibrado a 1 metro para personas)*
-* **[ControlAutoDron_Grupo1.apk](APK/ControlAutoDron_Grupo1.apk)** *(version liviana original)*
+* **[ControlAutoDron_Grupo1_v2.apk](APK/ControlAutoDron_Grupo1_v2.apk)** *(version nueva con seguimiento de objetos mejorado)*
+* **[ControlAutoDron_Grupo1.apk](APK/ControlAutoDron_Grupo1.apk)** *(version anterior)*
 
 ## Documentacion (PDF)
 * **[Informe Tecnico Proyecto Dron y Auto](Documentacion/Informe_Tecnico_Proyecto_Dron_y_Auto.pdf)**
