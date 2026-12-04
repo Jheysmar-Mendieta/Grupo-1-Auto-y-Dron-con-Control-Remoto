@@ -150,11 +150,55 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
     private volatile boolean carTrackingActive = false;
     private volatile boolean carVisionBusy = false;
     private long lastCarAiServoStepMs = 0L;
-    private long lastCarAiMotorStepMs = 0L;
+    private String lastCarAiSentCmd = "S";
 
-    private final Runnable carAutoStopPulseRunnable = () -> {
-        if (!isDirectionButtonHeld && carTrackingActive) {
-            enviarComando("S");
+    // Control de motores del seguimiento IA del auto
+    private static final long CAR_AI_KEEPALIVE_MS = 250L;       // reenvío de "F" mientras deba seguir avanzando
+    private static final float CAR_AI_TURN_DEADBAND = 0.16f;    // tolerancia horizontal antes de girar (centrado más preciso)
+    private static final long CAR_AI_TURN_MIN_MS = 80L;         // pulso de giro mínimo (objeto apenas corrido)
+    private static final long CAR_AI_TURN_MAX_MS = 200L;        // pulso de giro máximo (objeto en el borde)
+    private static final long CAR_AI_VIDEO_LATENCY_MS = 160L;   // atraso aproximado del video de la ESP32-CAM
+    private static final long CAR_AI_SEARCH_MS = 600L;          // búsqueda corta al perder el objeto por un costado
+    private static final long CAR_AI_FRAME_STALL_MS = 500L;     // sin video nuevo -> frenar
+    private static final float CAR_AI_APPROACH_RATE = 0.45f;   // velocidad de acercamiento que dispara reacción anticipada
+    private volatile long mjpegFrameSeq = 0L;
+    private volatile long latestFrameUptimeMs = 0L;
+    private long lastAiProcessedFrameSeq = -1L;
+    private long carAiLastMotorSendMs = 0L;
+    private long carAiTurnSettleUntilMs = 0L;
+
+    // Ganancia de giro APRENDIDA por lado: si un giro casi no movió el objeto en la imagen, el
+    // siguiente giro hacia ese lado dura más; si se pasó de largo, dura menos. Compensa que los
+    // motores de un lado respondan menos (el auto "tira" hacia un costado).
+    private static final float CAR_AI_GAIN_MIN = 0.7f;
+    private static final float CAR_AI_GAIN_MAX = 2.6f;
+    private float carAiGainL = 1.2f;
+    private float carAiGainR = 1.0f;
+    private boolean carAiTurnEvalPending = false;
+    private float carAiTurnErrBefore = 0f;
+    private String carAiTurnDirEval = null;
+
+    // Corrección de desvío mientras avanza: acumula cuánto tiempo el objeto queda corrido hacia un
+    // lado (aunque sea poco) y da un toque de giro hacia ese lado SIN frenar el avance.
+    private static final float CAR_AI_DRIFT_LIMIT = 0.035f;     // error acumulado (fracción de imagen x segundo)
+    private static final float CAR_AI_DRIFT_MIN_ERR = 0.04f;    // por debajo de esto se considera centrado
+    private float carAiDriftIntegral = 0f;
+    private long carAiDriftLastMs = 0L;
+    private String carAiAfterPulseCmd = "S";
+
+    // Frena al final de un pulso de giro/retroceso. Si el comando de movimiento todavía no salió
+    // por Wi-Fi, espera a que salga para que el "S" no lo reemplace en la cola de envío.
+    private final Runnable carAutoStopPulseRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (isDirectionButtonHeld || !carTrackingActive || "S".equals(lastCarAiSentCmd)) return;
+            if (pendingMotorCmd.get() != null) {
+                mainHandler.postDelayed(this, 30L);
+                return;
+            }
+            String siguiente = carAiAfterPulseCmd;
+            carAiAfterPulseCmd = "S";
+            carAiEnviarMotor(siguiente);
         }
     };
 
@@ -237,6 +281,13 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
                 TelloAiObjectTracker.CAPTURE_HEIGHT,
                 Bitmap.Config.ARGB_8888
         );
+        // Auto: distancia objetivo fija por tipo de objeto y búsqueda corta (no dar vueltas)
+        carAiTracker.setFixedClassReference(true);
+        carAiTracker.setActiveSearchMs(CAR_AI_SEARCH_MS);
+        carAiTracker.setFastResponse(true);
+        // El seguimiento por color puede derivar al fondo: en el auto solo puente corto y sin manejar con él
+        carAiTracker.setVisualBridgeMaxMs(500L);
+        carAiTracker.setSearchFromAiOnly(true);
         final Context appCtx = getApplicationContext();
         carVisionExecutor.execute(() -> carAiTracker.initialize(appCtx));
 
@@ -658,6 +709,11 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
                                     }
                                     ivEsp32Stream.setImageBitmap(finalBmp);
                                     latestMjpegBitmap = finalBmp;
+                                    latestFrameUptimeMs = SystemClock.uptimeMillis();
+                                    mjpegFrameSeq++;
+                                    if (carTrackingActive) {
+                                        ejecutarCicloVisionAuto();
+                                    }
                                     if (carTrackingOverlayView != null && ivEsp32Stream.getWidth() > 0 && ivEsp32Stream.getHeight() > 0) {
                                         float viewAspect = (float) ivEsp32Stream.getWidth() / (float) ivEsp32Stream.getHeight();
                                         float videoAspect = (float) finalBmp.getWidth() / (float) Math.max(1, finalBmp.getHeight());
@@ -864,7 +920,7 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
                     Toast.makeText(this, "Objetivo fijado en Auto: " + lockedObj, Toast.LENGTH_SHORT).show();
                 } else {
                     Toast.makeText(this,
-                            "Toca el recuadro de un objeto común detectado (Persona, Botella, Pelota, Celular, Vaso, Mochila o Libro)",
+                            "Toca cualquier objeto bien iluminado en el video para fijarlo (IA + Color)",
                             Toast.LENGTH_SHORT).show();
                 }
             });
@@ -919,6 +975,14 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
             switchGyro.setChecked(false);
         }
         carAiTracker.resetTrackingState();
+        lastCarAiSentCmd = "?"; // fuerza un "S" real en la primera decisión de frenar
+        carAiLastMotorSendMs = 0L;
+        carAiTurnSettleUntilMs = 0L;
+        lastAiProcessedFrameSeq = -1L;
+        carAiTurnEvalPending = false;
+        carAiDriftIntegral = 0f;
+        carAiDriftLastMs = 0L;
+        carAiAfterPulseCmd = "S";
         carTrackingActive = true;
         if (carTrackingOverlayView != null) {
             carTrackingOverlayView.setTrackingEnabled(true);
@@ -941,6 +1005,11 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
         carTrackingActive = false;
         mainHandler.removeCallbacks(carTrackingLoopRunnable);
         mainHandler.removeCallbacks(carAutoStopPulseRunnable);
+        // El avance ahora es continuo: si la IA dejó el auto andando, frenarlo al desactivar
+        if (!"S".equals(lastCarAiSentCmd)) {
+            lastCarAiSentCmd = "S";
+            enviarComando("S");
+        }
         if (carTrackingOverlayView != null) {
             carTrackingOverlayView.setTrackingEnabled(false);
         }
@@ -998,6 +1067,21 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
             return;
         }
 
+        // Si el video se congeló, no seguir andando a ciegas (y avisarlo: suele ser caída de 5V en la ESP32-CAM)
+        long sinVideoMs = SystemClock.uptimeMillis() - latestFrameUptimeMs;
+        if (sinVideoMs > CAR_AI_FRAME_STALL_MS) {
+            if (!"S".equals(lastCarAiSentCmd)) {
+                carAiDetener();
+            }
+            tvActiveCommand.setText(String.format(Locale.US, "⚠ SIN VIDEO DE LA CÁMARA (%.1f s)", sinVideoMs / 1000f));
+        }
+
+        // Solo analizar imágenes NUEVAS (no repetir decisiones sobre el mismo cuadro viejo)
+        final long frameSeq = mjpegFrameSeq;
+        if (frameSeq == lastAiProcessedFrameSeq) {
+            return;
+        }
+
         if (carVisionBusy || carVisionExecutor == null || carVisionExecutor.isShutdown()) {
             return;
         }
@@ -1010,22 +1094,25 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
             );
         }
 
-        try {
-            Canvas canvas = new Canvas(carAiFrameBitmap);
-            Rect dst = new Rect(0, 0, TelloAiObjectTracker.CAPTURE_WIDTH, TelloAiObjectTracker.CAPTURE_HEIGHT);
-            canvas.drawBitmap(srcBmp, null, dst, null);
-        } catch (Exception e) {
-            return;
-        }
-
+        lastAiProcessedFrameSeq = frameSeq;
+        final long frameUptimeMs = latestFrameUptimeMs;
         carVisionBusy = true;
         final Context appCtx = getApplicationContext();
+        final Bitmap frameParaIa = carAiFrameBitmap;
         carVisionExecutor.execute(() -> {
             try {
+                // Escalar la imagen en el hilo de la IA (no en el de la pantalla) para que el video fluya
+                try {
+                    Canvas canvas = new Canvas(frameParaIa);
+                    Rect dst = new Rect(0, 0, TelloAiObjectTracker.CAPTURE_WIDTH, TelloAiObjectTracker.CAPTURE_HEIGHT);
+                    canvas.drawBitmap(srcBmp, null, dst, null);
+                } catch (Exception e) {
+                    return;
+                }
                 if (!carAiTracker.isInitialized()) {
                     carAiTracker.initialize(appCtx);
                 }
-                carAiTracker.processFrame(carAiFrameBitmap, 100, carWorkerAiResult);
+                carAiTracker.processFrame(frameParaIa, 100, carWorkerAiResult);
                 if (!carTrackingActive) return;
 
                 final TelloAiObjectTracker.AiTrackingOutput uiAi = new TelloAiObjectTracker.AiTrackingOutput();
@@ -1049,6 +1136,9 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
                 uiAi.cmdPitchB = carWorkerAiResult.cmdPitchB;
                 uiAi.cmdThrottleC = carWorkerAiResult.cmdThrottleC;
                 uiAi.cmdYawD = carWorkerAiResult.cmdYawD;
+                uiAi.distanceError = carWorkerAiResult.distanceError;
+                uiAi.tooClose = carWorkerAiResult.tooClose;
+                uiAi.colorBridgeOnly = carWorkerAiResult.colorBridgeOnly;
                 uiAi.detections.addAll(carWorkerAiResult.detections);
 
                 mainHandler.post(() -> {
@@ -1056,76 +1146,200 @@ public class CarControlActivity extends AppCompatActivity implements SensorEvent
                     if (carTrackingOverlayView != null) {
                         carTrackingOverlayView.updateTrackingState(uiAi, true);
                     }
-                    aplicarControlIaEnAutoYServo(uiAi);
+                    aplicarControlIaEnAutoYServo(uiAi, frameUptimeMs);
                 });
             } finally {
                 carVisionBusy = false;
+                // Encadenar: si mientras se analizaba llegó otra imagen, procesarla ya mismo
+                mainHandler.post(() -> {
+                    if (carTrackingActive && !isFinishing()) {
+                        ejecutarCicloVisionAuto();
+                    }
+                });
             }
         });
     }
 
-    private void aplicarControlIaEnAutoYServo(TelloAiObjectTracker.AiTrackingOutput uiAi) {
+    private void carAiEnviarMotor(String cmd) {
+        lastCarAiSentCmd = cmd;
+        carAiLastMotorSendMs = SystemClock.uptimeMillis();
+        // Un "S" de confirmación pendiente no debe cortar un avance nuevo
+        mainHandler.removeCallbacks(stopConfirmRunnable);
+        enviarComando(cmd);
+        if ("S".equals(cmd)) {
+            mainHandler.postDelayed(stopConfirmRunnable, 100L);
+        }
+    }
+
+    // Frena solo si hace falta (evita mandar "S" 10 veces por segundo y saturar el Wi-Fi)
+    private void carAiDetener() {
+        mainHandler.removeCallbacks(carAutoStopPulseRunnable);
+        if (!"S".equals(lastCarAiSentCmd)) {
+            carAiEnviarMotor("S");
+        }
+    }
+
+    // Giro corto: manda L/R, frena tras durMs y no vuelve a girar hasta analizar una imagen
+    // recibida DESPUÉS de este giro (evita pasarse por el atraso del video).
+    private void carAiPulsoGiro(String turnCmd, long durMs, long now) {
+        carAiPulsoGiro(turnCmd, durMs, now, Float.NaN, "S");
+    }
+
+    /**
+     * @param errAntes error horizontal antes del giro (NaN = no evaluar, p. ej. en búsqueda)
+     * @param despues  comando al terminar el pulso: "S" (frenar) o "F" (seguir avanzando)
+     */
+    private void carAiPulsoGiro(String turnCmd, long durMs, long now, float errAntes, String despues) {
+        mainHandler.removeCallbacks(carAutoStopPulseRunnable);
+        carAiAfterPulseCmd = despues;
+        carAiEnviarMotor(turnCmd);
+        mainHandler.postDelayed(carAutoStopPulseRunnable, durMs);
+        carAiTurnSettleUntilMs = now + durMs + CAR_AI_VIDEO_LATENCY_MS;
+        carAiTurnEvalPending = !Float.isNaN(errAntes);
+        carAiTurnErrBefore = Float.isNaN(errAntes) ? 0f : errAntes;
+        carAiTurnDirEval = turnCmd;
+    }
+
+    private float carAiGananciaDe(String turnCmd) {
+        return "L".equals(turnCmd) ? carAiGainL : carAiGainR;
+    }
+
+    // Compara el error antes y después del giro y ajusta la ganancia de ese lado
+    private void carAiEvaluarGiro(float errDespues) {
+        if (!carAiTurnEvalPending || carAiTurnDirEval == null) return;
+        carAiTurnEvalPending = false;
+        float antes = carAiTurnErrBefore;
+        boolean cruzo = Math.signum(errDespues) != Math.signum(antes)
+                && Math.abs(errDespues) > CAR_AI_TURN_DEADBAND;
+        float factor = 1.0f;
+        if (cruzo) {
+            factor = 0.85f;                                   // se pasó de largo -> giros más cortos
+        } else if (Math.signum(errDespues) == Math.signum(antes)
+                && Math.abs(errDespues) > Math.abs(antes) * 0.80f) {
+            factor = 1.20f;                                   // casi no corrigió -> giros más largos
+        }
+        if ("L".equals(carAiTurnDirEval)) {
+            carAiGainL = Math.max(CAR_AI_GAIN_MIN, Math.min(CAR_AI_GAIN_MAX, carAiGainL * factor));
+        } else {
+            carAiGainR = Math.max(CAR_AI_GAIN_MIN, Math.min(CAR_AI_GAIN_MAX, carAiGainR * factor));
+        }
+    }
+
+    private void aplicarControlIaEnAutoYServo(TelloAiObjectTracker.AiTrackingOutput uiAi, long frameUptimeMs) {
+        long now = SystemClock.uptimeMillis();
+        boolean imagenPosteriorAlGiro = frameUptimeMs >= carAiTurnSettleUntilMs;
+        boolean avanzandoORetrocediendo = "F".equals(lastCarAiSentCmd) || "B".equals(lastCarAiSentCmd);
+
         if (!uiAi.targetLocked) {
-            mainHandler.removeCallbacks(carAutoStopPulseRunnable);
             if (uiAi.searching) {
-                long now = SystemClock.uptimeMillis();
-                if (now - lastCarAiMotorStepMs >= 280L) {
-                    lastCarAiMotorStepMs = now;
+                // Búsqueda corta (~0.6 s) hacia el lado por donde salió el objeto; después queda quieto
+                if (avanzandoORetrocediendo) {
+                    carAiDetener();
+                }
+                if (imagenPosteriorAlGiro) {
                     String searchCmd = (uiAi.searchDir < 0) ? "L" : "R";
-                    enviarComando(searchCmd);
-                    mainHandler.removeCallbacks(carAutoStopPulseRunnable);
-                    mainHandler.postDelayed(carAutoStopPulseRunnable, 90L);
+                    carAiPulsoGiro(searchCmd, CAR_AI_TURN_MIN_MS + 20L, now);
                 }
                 String dirTxt = (uiAi.searchDir > 0) ? "DERECHA →" : "← IZQUIERDA";
-                tvActiveCommand.setText("BUSCANDO OBJETO (" + dirTxt + ") | CÁM " + currentServoAngle + "°");
+                tvActiveCommand.setText("IA BUSCANDO OBJETO (" + dirTxt + ")");
             } else {
-                enviarComando("S");
-                tvActiveCommand.setText("IA AUTO BUSCANDO [" + uiAi.filterShortLabelEs + "]");
+                carAiDetener();
+                tvActiveCommand.setText("IA AUTO ESPERANDO [" + uiAi.filterShortLabelEs + "]");
             }
             return;
         }
 
-        long now = SystemClock.uptimeMillis();
         String objName = (uiAi.lockedLabelEs != null && !uiAi.lockedLabelEs.isEmpty())
                 ? uiAi.lockedLabelEs : "OBJETO";
 
-        // 1. Eje Vertical (Arriba / Abajo) -> Servo de Cámara (U0T / GPIO 1)
-        float errY = 0.50f - uiAi.normCenterY; // >0 objeto arriba en imagen, <0 objeto abajo
-        if (Math.abs(errY) > 0.09f && (now - lastCarAiServoStepMs >= 160L)) {
-            lastCarAiServoStepMs = now;
-            int stepDeg = Math.round(errY * 22.0f);
-            if (Math.abs(stepDeg) < 3) stepDeg = (errY > 0) ? 3 : -3;
-            if (invertServoTilt) stepDeg = -stepDeg;
-            enviarAnguloServo(currentServoAngle + stepDeg, false);
-        }
-
-        // 2. Eje Horizontal (Giro L/R) y Distancia (Avance F / Retroceso B) con las ruedas
-        if (now - lastCarAiMotorStepMs < 240L) {
+        // Objeto seguido SOLO por color (la IA no lo confirmó en este cuadro): no girar ni buscar
+        // con esa posición, porque puede haberse corrido al fondo. Esperar a que la IA lo confirme.
+        if (uiAi.colorBridgeOnly) {
+            if (!"S".equals(lastCarAiSentCmd) && now - carAiLastMotorSendMs > 300L) {
+                carAiDetener();
+            }
+            tvActiveCommand.setText("IA CONFIRMANDO " + objName + "…");
             return;
         }
-        lastCarAiMotorStepMs = now;
 
+        // NOTA: No movemos el servo SG90 automáticamente durante el seguimiento de ruedas
+        // porque el pico de corriente simultáneo (servo + 4 motores) tumba los 5V y reinicia la ESP32-CAM.
+
+        // Lectura de distancia: tamaño del objeto + VELOCIDAD con que se acerca o se aleja
+        // (approachRate > 0 = se agranda en la imagen = se acerca)
+        boolean acercandoseRapido = uiAi.approachRate > CAR_AI_APPROACH_RATE && uiAi.distanceError < 0.05f;
+        boolean alejandoseRapido = uiAi.approachRate < -CAR_AI_APPROACH_RATE && uiAi.distanceError > -0.05f;
+        boolean quiereRetroceder = uiAi.cmdPitchB < 0 || uiAi.tooClose || acercandoseRapido;
+        boolean quiereAvanzar = !quiereRetroceder && (uiAi.cmdPitchB > 0 || alejandoseRapido)
+                && !isWallAhead && (esp32DistanceCm < 0f || esp32DistanceCm > 18.0f);
+        // Si el objeto se viene encima, retroceder tiene prioridad sobre centrar el giro
+        boolean retrocesoUrgente = uiAi.tooClose || acercandoseRapido;
+
+        // 1. Giro corto y proporcional, solo con una imagen posterior al giro anterior
         float errX = uiAi.normCenterX - 0.50f; // <0 izquierda, >0 derecha
-        if (Math.abs(errX) > 0.15f) {
+        if (imagenPosteriorAlGiro) {
+            carAiEvaluarGiro(errX);
+        }
+        if (Math.abs(errX) > CAR_AI_TURN_DEADBAND && !retrocesoUrgente) {
+            if (!imagenPosteriorAlGiro) {
+                // Todavía no vemos el resultado del giro anterior: no seguir avanzando desalineado
+                if (avanzandoORetrocediendo) carAiDetener();
+                return;
+            }
+            float t = (Math.abs(errX) - CAR_AI_TURN_DEADBAND) / (0.50f - CAR_AI_TURN_DEADBAND);
+            t = Math.max(0f, Math.min(1f, t));
             String turnCmd = (errX < 0f) ? "L" : "R";
-            enviarComando(turnCmd);
+            float ganancia = carAiGananciaDe(turnCmd);
+            long durMs = Math.round((CAR_AI_TURN_MIN_MS + t * (CAR_AI_TURN_MAX_MS - CAR_AI_TURN_MIN_MS)) * ganancia);
+            carAiDriftIntegral = 0f;
+            carAiPulsoGiro(turnCmd, durMs, now, errX, "S");
+            tvActiveCommand.setText(String.format(Locale.US, "IA SIGUIENDO %s · GIRO %s %d ms (x%.2f)",
+                    objName, turnCmd, durMs, ganancia));
+            return;
+        }
+
+        // 2. Distancia: avance y retroceso CONTINUOS (reenvío cada 250 ms), frenar solo al llegar
+        if (!quiereAvanzar) {
+            carAiDriftIntegral = 0f;
+            carAiDriftLastMs = 0L;
+        }
+        if (quiereRetroceder) {
             mainHandler.removeCallbacks(carAutoStopPulseRunnable);
-            mainHandler.postDelayed(carAutoStopPulseRunnable, 120L);
-            tvActiveCommand.setText("IA SIGUIENDO " + objName + " · GIRO " + turnCmd + " | CÁM " + currentServoAngle + "°");
-        } else if (uiAi.cmdPitchB > 0 && !isWallAhead && (esp32DistanceCm < 0f || esp32DistanceCm > 18.0f)) {
-            enviarComando("F");
-            mainHandler.removeCallbacks(carAutoStopPulseRunnable);
-            mainHandler.postDelayed(carAutoStopPulseRunnable, 165L);
-            tvActiveCommand.setText("IA SIGUIENDO " + objName + " · AVANZANDO | CÁM " + currentServoAngle + "°");
-        } else if (uiAi.cmdPitchB < -12) {
-            enviarComando("B");
-            mainHandler.removeCallbacks(carAutoStopPulseRunnable);
-            mainHandler.postDelayed(carAutoStopPulseRunnable, 140L);
-            tvActiveCommand.setText("IA " + objName + " · MANT. DISTANCIA (ATRÁS) | CÁM " + currentServoAngle + "°");
+            if (!"B".equals(lastCarAiSentCmd) || now - carAiLastMotorSendMs >= CAR_AI_KEEPALIVE_MS) {
+                carAiEnviarMotor("B");
+            }
+            tvActiveCommand.setText("IA " + objName + (acercandoseRapido ? " · SE ACERCA RÁPIDO (ATRÁS)" : " · MANT. DISTANCIA (ATRÁS)"));
+        } else if (quiereAvanzar) {
+            // Acumular el desvío mientras avanza (aunque el objeto esté dentro de la tolerancia)
+            long dtMs = (carAiDriftLastMs > 0L) ? Math.min(300L, now - carAiDriftLastMs) : 0L;
+            carAiDriftLastMs = now;
+            if ("F".equals(lastCarAiSentCmd) && Math.abs(errX) > CAR_AI_DRIFT_MIN_ERR) {
+                carAiDriftIntegral += errX * (dtMs / 1000f);
+            } else {
+                carAiDriftIntegral *= 0.7f; // centrado: olvidar de a poco
+            }
+            if (Math.abs(carAiDriftIntegral) > CAR_AI_DRIFT_LIMIT && imagenPosteriorAlGiro) {
+                // Toque de giro hacia el lado del objeto y SEGUIR avanzando al terminar
+                String turnCmd = (carAiDriftIntegral < 0f) ? "L" : "R";
+                long durMs = Math.round(CAR_AI_TURN_MIN_MS * carAiGananciaDe(turnCmd));
+                carAiDriftIntegral = 0f;
+                carAiPulsoGiro(turnCmd, durMs, now, errX, "F");
+                tvActiveCommand.setText(String.format(Locale.US, "IA SIGUIENDO %s · AVANZA + CORRIGE %s %d ms",
+                        objName, turnCmd, durMs));
+                return;
+            }
+            if (!"F".equals(lastCarAiSentCmd) || now - carAiLastMotorSendMs >= CAR_AI_KEEPALIVE_MS) {
+                // No pisar un toque de corrección en curso (terminará en "F" solo)
+                if (!("L".equals(lastCarAiSentCmd) || "R".equals(lastCarAiSentCmd)) || !"F".equals(carAiAfterPulseCmd)) {
+                    mainHandler.removeCallbacks(carAutoStopPulseRunnable);
+                    carAiEnviarMotor("F");
+                }
+            }
+            tvActiveCommand.setText(String.format(Locale.US, "IA SIGUIENDO %s · AVANZANDO (L x%.2f · R x%.2f)",
+                    objName, carAiGainL, carAiGainR));
         } else {
-            mainHandler.removeCallbacks(carAutoStopPulseRunnable);
-            enviarComando("S");
-            tvActiveCommand.setText("IA ENFOCANDO " + objName + " (" + uiAi.lockedConfidencePct + "%) | CÁM " + currentServoAngle + "°");
+            carAiDetener();
+            tvActiveCommand.setText("IA ENFOCANDO " + objName + " (" + uiAi.lockedConfidencePct + "%)");
         }
     }
 

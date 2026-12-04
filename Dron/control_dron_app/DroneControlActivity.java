@@ -505,7 +505,7 @@ public class DroneControlActivity extends AppCompatActivity implements SensorEve
                 Toast.makeText(this, "Objetivo fijado y distancia calibrada: " + lockedObj, Toast.LENGTH_SHORT).show();
             } else {
                 Toast.makeText(this,
-                        "Toca el recuadro de un objeto común detectado (Persona, Botella, Pelota, Celular, Vaso, Mochila o Libro)",
+                        "Toca cualquier objeto bien iluminado en el video para fijarlo (IA + Color)",
                         Toast.LENGTH_SHORT).show();
             }
         });
